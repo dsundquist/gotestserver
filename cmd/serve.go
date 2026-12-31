@@ -12,11 +12,13 @@ import (
 	"io"
 	"io/ioutil"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -128,6 +130,16 @@ func serve(listeningIP string, port int, https bool, mtls bool, cert string, key
 		location = listeningIP + ":" + strconv.Itoa(port)
 	}
 
+	delay := getRequestDelay()
+	if delay > 0 {
+		fmt.Printf("Delaying incoming connections by %v (GOTESTSERVER_REQUEST_DELAY)\n", delay)
+	}
+
+	ln, err := listenWithDelay(location, delay)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	if mtls { // mTLS server (doesn't utlize all parameters) https://venilnoronha.io/a-step-by-step-guide-to-mtls-in-go
 
 		// Create a CA certificate pool and add cert.pem to it
@@ -161,7 +173,7 @@ func serve(listeningIP string, port int, https bool, mtls bool, cert string, key
 			server.TLSNextProto = make(map[string]func(*http.Server, *tls.Conn, http.Handler))
 		}
 
-		err = server.ListenAndServeTLS(cert, key)
+		err = server.ServeTLS(ln, cert, key)
 
 	} else if https { // The HTTPS Server
 
@@ -259,10 +271,10 @@ func serve(listeningIP string, port int, https bool, mtls bool, cert string, key
 			server.TLSNextProto = make(map[string]func(*http.Server, *tls.Conn, http.Handler))
 		}
 
-		err = server.ListenAndServeTLS(cert, key)
+		err = server.ServeTLS(ln, cert, key)
 		// err = http.ListenAndServeTLS(location, cert, key, nil)
 	} else { // Normal HTTP Server
-		err = http.ListenAndServe(location, nil)
+		err = http.Serve(ln, nil)
 	}
 
 	if err != nil {
@@ -533,6 +545,66 @@ func Servefiles(w http.ResponseWriter, req *http.Request) {
 	}
 
 	http.ServeFile(w, req, path)
+}
+
+// getRequestDelay returns the per-connection startup delay from GOTESTSERVER_REQUEST_DELAY.
+// Accepts Go duration strings (eg "300ms", "2s") or numeric seconds (eg "0.3" or "2").
+func getRequestDelay() time.Duration {
+	v := strings.TrimSpace(os.Getenv("GOTESTSERVER_REQUEST_DELAY"))
+	if v == "" {
+		return 0
+	}
+	dur, err := time.ParseDuration(v)
+	if err != nil {
+		sec, err2 := strconv.ParseFloat(v, 64)
+		if err2 != nil {
+			log.Fatalf("Invalid GOTESTSERVER_REQUEST_DELAY %q: use Go duration (eg 300ms, 2s) or seconds (eg 0.3)", v)
+		}
+		dur = time.Duration(sec * float64(time.Second))
+	}
+	if dur < 0 {
+		log.Fatalf("Invalid GOTESTSERVER_REQUEST_DELAY %q: duration must be non-negative", v)
+	}
+	return dur
+}
+
+type delayedListener struct {
+	net.Listener
+	delay time.Duration
+}
+
+func (l *delayedListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &delayedConn{Conn: conn, delay: l.delay}, nil
+}
+
+// delayedConn sleeps once before the first Read so both TLS handshakes
+// (e.g. WARP managed-network probes) and plain HTTP requests are delayed.
+type delayedConn struct {
+	net.Conn
+	delay time.Duration
+	once  sync.Once
+}
+
+func (c *delayedConn) Read(p []byte) (int, error) {
+	c.once.Do(func() {
+		time.Sleep(c.delay)
+	})
+	return c.Conn.Read(p)
+}
+
+func listenWithDelay(addr string, delay time.Duration) (net.Listener, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if delay > 0 {
+		return &delayedListener{Listener: ln, delay: delay}, nil
+	}
+	return ln, nil
 }
 
 // getMaxSleepDuration returns maximum sleep allowed from env var or default (300s)
