@@ -169,11 +169,7 @@ func serve(listeningIP string, port int, https bool, mtls bool, cert string, key
 			TLSConfig: tlsConfig,
 		}
 
-		if http1 {
-			server.TLSNextProto = make(map[string]func(*http.Server, *tls.Conn, http.Handler))
-		}
-
-		err = server.ServeTLS(ln, cert, key)
+		err = serveTLS(server, ln, cert, key, http1)
 
 	} else if https { // The HTTPS Server
 
@@ -267,11 +263,7 @@ func serve(listeningIP string, port int, https bool, mtls bool, cert string, key
 			TLSConfig: tlsConfig,
 		}
 
-		if http1 {
-			server.TLSNextProto = make(map[string]func(*http.Server, *tls.Conn, http.Handler))
-		}
-
-		err = server.ServeTLS(ln, cert, key)
+		err = serveTLS(server, ln, cert, key, http1)
 		// err = http.ListenAndServeTLS(location, cert, key, nil)
 	} else { // Normal HTTP Server
 		err = http.Serve(ln, nil)
@@ -287,6 +279,47 @@ func serve(listeningIP string, port int, https bool, mtls bool, cert string, key
 			// log.Print("\topenssl  x509  -req  -days 365  -in server.csr  -signkey server.key  -out server.crt")
 		}
 		log.Fatal(err)
+	}
+}
+
+func serveTLS(server *http.Server, ln net.Listener, certFile, keyFile string, http1 bool) error {
+	if http1 {
+		server.TLSNextProto = make(map[string]func(*http.Server, *tls.Conn, http.Handler))
+		return server.ServeTLS(ln, certFile, keyFile)
+	}
+	if certFile != "" || keyFile != "" {
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return err
+		}
+		server.TLSConfig.Certificates = []tls.Certificate{cert}
+	}
+	configureHTTP2TLS(server.TLSConfig)
+	return server.ServeTLS(ln, "", "")
+}
+
+// configureHTTP2TLS prevents negotiating ALPN h2 on connections limited to
+// TLS 1.0/1.1 (RFC 7540 section 9.2 requires TLS 1.2+), allowing those clients
+// to fall back to HTTP/1.1 instead of failing after the handshake.
+func configureHTTP2TLS(tlsConfig *tls.Config) {
+	tlsConfig.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		var maxClient uint16
+		for _, v := range hello.SupportedVersions {
+			if v > maxClient {
+				maxClient = v
+			}
+		}
+		effectiveMax := maxClient
+		if tlsConfig.MaxVersion != 0 && (effectiveMax == 0 || tlsConfig.MaxVersion < effectiveMax) {
+			effectiveMax = tlsConfig.MaxVersion
+		}
+		if effectiveMax == 0 || effectiveMax >= tls.VersionTLS12 {
+			return nil, nil
+		}
+		cfg := tlsConfig.Clone()
+		cfg.NextProtos = []string{"http/1.1"}
+		cfg.GetConfigForClient = nil
+		return cfg, nil
 	}
 }
 
